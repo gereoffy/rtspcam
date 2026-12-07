@@ -464,8 +464,19 @@ $('wrap').addEventListener('dblclick', () => { $('autozoom').checked = false; zo
 // (the whole clip is known, so the camera "looks ahead"), then played back by time. A manual zoom or drag switches it off.
 let follow = null, followSig = '';
 // pre: the view already follows a motion that is below the alarm threshold, from this part of it on (the largest group, the
-// orange cells: a person comes into view before the alarm)
-const FOLLOW = {step: 0.04, sigma: 0.75, margin: 2.0, minFrac: 0.25, pre: 0.4};
+// orange cells: a person comes into view before the alarm), if it has at least preMin cells.
+// lead: only the frames of the alarms (the green bands) and of the lead seconds before each count; between two alarms the
+// view glides from one to the other (scattered noise cells and the clock must not pull it around). near: see followPoints.
+const FOLLOW = {step: 0.04, sigma: 0.75, margin: 2.0, minFrac: 0.25, pre: 0.4, preMin: 3, lead: 5, near: 0.3};
+// the alarm bands [[start, end] s] -> is time t in one of them or in the lead before it?
+const nearAlarm = (runs, t) => runs.some(r => t >= r[0] - FOLLOW.lead && t <= r[1]);
+function mapRuns() {                            // the alarm bands of the .mvmap (flag 4, as the green timeline background)
+  const runs = [];
+  for (let i = 0; i < tms.length; ) { if (!(fl[i] & 4)) { i++; continue; }
+    let j = i; while (j + 1 < tms.length && (fl[j + 1] & 4)) j++;
+    runs.push([tms[i] / 1000, (j + 1 < tms.length ? tms[j + 1] : tms[j] + 40) / 1000]); i = j + 1; }
+  return runs;
+}
 // bounding box of the cells, without the outermost 3% on each side (a few stray cells far from the rest must not blow the box up)
 function trimBox(xs, ys) {
   const n = xs.length; if (!n) return null;
@@ -476,21 +487,29 @@ function followPoints() {
   const pts = []; let W = 0, H = 0;
   if (tuneOn && vecs && tA) {
     W = vecs.w; H = vecs.h;
-    for (let i = 0; i < vecs.t.length; i++) { if (!vecs.has[i] || tA.over[i] || tA.cluster[i] < FOLLOW.pre * TP.min_cluster) continue;
+    const preThr = Math.max(FOLLOW.preMin, FOLLOW.pre * TP.min_cluster);
+    for (let i = 0; i < vecs.t.length; i++) { if (!vecs.has[i] || tA.over[i] || tA.cluster[i] < Math.min(preThr, TP.min_cluster) || !nearAlarm(tA.runs, vecs.t[i] / 1000)) continue;
       const r = tuneAnalyze(i, true), xs = [], ys = [], red = r.best >= TP.min_cluster;     // below the threshold: the largest group
       for (const idx of r.act) if (red ? r.sizes[tlab[idx]] >= TP.min_cluster : tlab[idx] === r.bestId) { xs.push(((idx % tGW) - 1) * 16); ys.push((((idx / tGW) | 0) - 1) * 16); }
-      const b = trimBox(xs, ys); if (b) pts.push({t: vecs.t[i] / 1000, ...b}); }
+      const b = trimBox(xs, ys); if (b) pts.push({t: vecs.t[i] / 1000, red, ...b}); }
   } else if (!tuneOn && hdr && tms.length) {
     W = hdr.w; H = hdr.h;
-    for (let i = 0; i < tms.length; i++) { if ((fl[i] & SKIPF) || !cnt[i]) continue; const xs = [], ys = [];
+    const runs = mapRuns(), preThr = Math.max(FOLLOW.preMin, FOLLOW.pre * thr);
+    for (let i = 0; i < tms.length; i++) { if ((fl[i] & SKIPF) || !cnt[i] || !nearAlarm(runs, tms[i] / 1000)) continue; const xs = [], ys = [];
       // the red cells; without them the orange ones (the largest group below the threshold) when it is at least FOLLOW.pre of it
       let red = false; for (let k = 0; k < cnt[i] && !red; k++) red = bodyDv.getUint8(off[i] + 3 * k + 2) === 3;
-      const lvl = red ? 3 : metric[i] >= FOLLOW.pre * thr ? 2 : 0; if (!lvl) continue;
+      const lvl = red ? 3 : metric[i] >= preThr ? 2 : 0; if (!lvl) continue;
       for (let k = 0; k < cnt[i]; k++) { if (bodyDv.getUint8(off[i] + 3 * k + 2) !== lvl) continue;
         const c = bodyDv.getUint16(off[i] + 3 * k, true); xs.push((c % hdr.gw) * 16); ys.push(Math.floor(c / hdr.gw) * 16); }
-      const b = trimBox(xs, ys); if (b) pts.push({t: tms[i] / 1000, ...b}); }
+      const b = trimBox(xs, ys); if (b) pts.push({t: tms[i] / 1000, red: lvl === 3, ...b}); }
   }
-  return {pts, W, H};
+  // the red frames inside the alarm bands are the anchors; anything else (red outside the bands, orange anywhere) counts
+  // only near one: within lead seconds of it and within near of the picture's size from it (a person comes in where the
+  // alarm then begins; noise elsewhere in the picture, the clock's digits, do not pull the view)
+  const runs = tuneOn ? tA.runs : mapRuns(), inRun = t => runs.some(r => t >= r[0] && t <= r[1]);
+  const anchors = pts.filter(p => p.red && inRun(p.t)), cx = p => (p.x0 + p.x1) / 2, cy = p => (p.y0 + p.y1) / 2;
+  return {pts: pts.filter(p => (p.red && inRun(p.t)) || anchors.some(q => Math.abs(q.t - p.t) <= FOLLOW.lead &&
+    Math.abs(cx(q) - cx(p)) <= FOLLOW.near * W && Math.abs(cy(q) - cy(p)) <= FOLLOW.near * H)), W, H};
 }
 function followBuild() {
   // the length comes from the data (map / vectors), not from the <video>: the browser (Firefox with fragmented MP4) may report a shorter duration at this point
