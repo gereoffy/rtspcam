@@ -34,6 +34,19 @@ próbálja sorban: Hikvision `/ISAPI/Streaming/channels/101/picture`, Dahua/Imou
 `/cgi-bin/snapshot.cgi?channel=1` (ezek a `snapshot (maker's address)` sorok). Az olcsó kínai HS-Camera firmware
 (`GetSnapshotUri` hiba, nincs HTTP-szerver) semmilyen állóképet nem ad.
 
+## Képbeállítások (imaging)
+
+Az ONVIF képbeállításai közül a fényerő, a színtelítettség, a kontraszt és az élesség (ha a kamera adja):
+
+    python3 onvif_encoder.py Eteto imaging
+    brightness 50 (0-100)  saturation 50 (0-100)  contrast 50 (0-100)  sharpness 50 (0-100)
+    python3 onvif_encoder.py Eteto setimaging --sharpness 25
+
+Csak azt írja, ami eltér; a tartományt a kamera adja; a kamerában tartósan megmarad. Tapasztalat (Imou, IR éjjel): az
+erős zajszűrés egyszínű foltokká mossa a képet, az élesítés ezek szélén szemcsés, szálkás sávot rajzol – a bitráta / a
+`quality` ezen nem segít (a kamera képfeldolgozása csinálja, a tömörítés előtt). Az élesség 50 → 25: a sávok vékonyabbak,
+a kép még nem homályos; a zajszűrést ONVIF-en nem lehet állítani.
+
 ## Kódoló
 
 - `onvif_encoder.py KAMERA get` – a streamek beállításai (felbontás, fps, bitráta, minőség, GOP, profil).

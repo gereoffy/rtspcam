@@ -9,6 +9,8 @@
     onvif_encoder.py CAMERA time          (the camera's clock, time zone, DST flag; against this machine)
     onvif_encoder.py CAMERA settime --tz "CET-1CEST,M3.5.0,M10.5.0/3"   (zone with DST rules)
     onvif_encoder.py CAMERA settime --fixed   (this machine's current offset: for cameras without DST rules, daily)
+    onvif_encoder.py CAMERA imaging       (picture settings: brightness, saturation, contrast, sharpness, and their ranges)
+    onvif_encoder.py CAMERA setimaging [--sharpness 30] [--brightness 50] [--contrast 50] [--saturation 50]
     onvif_encoder.py CAMERA set [--token VideoEncoder000] [--width 1920 --height 1080] [--fps 15]
                                 [--bitrate 2048] [--quality 5] [--gop 30] [--profile Main]
 
@@ -48,7 +50,8 @@ import urllib.request
 from urllib.parse import quote, unquote, urlsplit
 
 NS = ('xmlns:s="http://www.w3.org/2003/05/soap-envelope" xmlns:tt="http://www.onvif.org/ver10/schema" '
-      'xmlns:trt="http://www.onvif.org/ver10/media/wsdl" xmlns:tds="http://www.onvif.org/ver10/device/wsdl"')
+      'xmlns:trt="http://www.onvif.org/ver10/media/wsdl" xmlns:tds="http://www.onvif.org/ver10/device/wsdl" '
+      'xmlns:timg="http://www.onvif.org/ver20/imaging/wsdl"')
 PORTS = (80, 8899, 6688)      # tried in this order without --port
 
 
@@ -336,6 +339,69 @@ VENDOR_SNAPSHOTS = ("/ISAPI/Streaming/channels/101/picture",     # Hikvision (ON
                     "/cgi-bin/snapshot.cgi?channel=1")          # Dahua / Imou
 
 
+# the picture settings of the ONVIF imaging service that are handled here, in the order of the schema (ImagingSettings20)
+IMAGING = (("brightness", "Brightness"), ("saturation", "ColorSaturation"), ("contrast", "Contrast"), ("sharpness", "Sharpness"))
+
+
+def imaging_target(cam):
+    """(imaging service path, video source token)"""
+    caps = cam.call("/onvif/device_service", "<tds:GetCapabilities><tds:Category>Imaging</tds:Category></tds:GetCapabilities>")
+    m = re.search(r"<(?:\w+:)?Imaging>.*?<(?:\w+:)?XAddr>(.*?)</", caps, re.S)
+    if not m:
+        raise RuntimeError("the camera has no ONVIF imaging service")
+    vs = cam.call(cam.media, "<trt:GetVideoSources/>")
+    t = re.search(r'VideoSources\b[^>]*token="([^"]+)"', vs)
+    if not t:
+        raise RuntimeError("the camera reported no video source")
+    return urlsplit(m.group(1)).path or "/onvif/imaging_service", t.group(1)
+
+
+def get_imaging(cam, path, src):
+    """{name: value} of the settings above that the camera reports, and {name: (min, max)}"""
+    strip = lambda x: re.sub(r"<(/?)[\w-]+:", r"<\1", x)
+    st = strip(cam.call(path, "<timg:GetImagingSettings><timg:VideoSourceToken>%s</timg:VideoSourceToken>"
+                              "</timg:GetImagingSettings>" % src))
+    vals, rng = {}, {}
+    for key, tag in IMAGING:
+        m = re.search(r"<%s>\s*([-\d.]+)\s*</%s>" % (tag, tag), st)
+        if m:
+            vals[key] = float(m.group(1))
+    try:
+        op = strip(cam.call(path, "<timg:GetOptions><timg:VideoSourceToken>%s</timg:VideoSourceToken></timg:GetOptions>" % src))
+        for key, tag in IMAGING:
+            m = re.search(r"<%s>\s*<Min>([-\d.]+)</Min>\s*<Max>([-\d.]+)</Max>" % tag, op)
+            if m:
+                rng[key] = (float(m.group(1)), float(m.group(2)))
+    except RuntimeError:
+        pass
+    return vals, rng
+
+
+def describe_imaging(vals, rng):
+    return "  ".join("%s %g%s" % (k, vals[k], " (%g-%g)" % rng[k] if k in rng else "") for k, _ in IMAGING if k in vals) \
+        or "(the camera reports none of brightness, saturation, contrast, sharpness)"
+
+
+def set_imaging(cam, path, src, want):
+    """SetImagingSettings with the values that differ (kept on the camera: ForcePersistence); returns True if it wrote"""
+    vals, rng = get_imaging(cam, path, src)
+    new = {}
+    for k, v in want.items():
+        if v is None:
+            continue
+        if k in rng and not rng[k][0] <= v <= rng[k][1]:
+            raise RuntimeError("%s %g is outside the camera's range %g-%g" % (k, v, rng[k][0], rng[k][1]))
+        if abs(vals.get(k, -1e9) - v) > 1e-6:
+            new[k] = v
+    if not new:
+        return False
+    body = "".join("<tt:%s>%g</tt:%s>" % (tag, new[k], tag) for k, tag in IMAGING if k in new)
+    cam.call(path, "<timg:SetImagingSettings><timg:VideoSourceToken>%s</timg:VideoSourceToken><timg:ImagingSettings>%s"
+                   "</timg:ImagingSettings><timg:ForcePersistence>true</timg:ForcePersistence></timg:SetImagingSettings>"
+             % (src, body))
+    return True
+
+
 def snapshot_url(cam, token):
     """the still picture URL of a profile (GetSnapshotUri), the host replaced by the one we reached; None if not offered"""
     r = cam.call(cam.media, "<trt:GetSnapshotUri><trt:ProfileToken>%s</trt:ProfileToken></trt:GetSnapshotUri>" % token)
@@ -428,7 +494,7 @@ def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("camera", help="rtsp://user:password@host/..., user:password@host, a name from cameras.url "
                     "or just the host (with --user/--password)")
-    ap.add_argument("action", choices=["url", "snapshot", "get", "set", "options", "time", "settime"],
+    ap.add_argument("action", choices=["url", "snapshot", "imaging", "setimaging", "get", "set", "options", "time", "settime"],
                     help="url: the RTSP URLs of the streams (and the snapshot URL, tried); snapshot: a still picture into --out; get: the settings; set: change them; options: what the camera allows per stream; "
                          "time: the camera's clock and time zone; settime: set the time zone (--tz, --fixed, --dst)")
     ap.add_argument("--tz", help="settime: time zone, e.g. %s (POSIX, with the DST rules: for cameras that "
@@ -450,6 +516,8 @@ def main():
     ap.add_argument("--bitrate", type=int, help="kbit/s")
     ap.add_argument("--gop", type=int, help="key frame interval in frames")
     ap.add_argument("--profile", choices=["Baseline", "Main", "High"])
+    for key, _ in IMAGING:
+        ap.add_argument("--" + key, type=float, help="setimaging: the picture's %s (the range: see imaging)" % key)
     ap.add_argument("--quality", type=float, help="encoding quality (Dahua/Imou: 1-6, higher is better). With variable bit "
                     "rate (VBR) this sets how much the picture gets, the bit rate is only the upper limit")
     a = ap.parse_args()
@@ -517,6 +585,21 @@ def main():
             with open(out, "wb") as fh:
                 fh.write(good[0][1])
             print("%s: %s" % (out, seen[good[0][0]][1]))
+        return
+    if a.action in ("imaging", "setimaging"):
+        try:
+            path, src = imaging_target(cam)
+            if a.action == "setimaging":
+                want = {k: getattr(a, k) for k, _ in IMAGING}
+                if all(v is None for v in want.values()):
+                    sys.exit("setimaging: give --sharpness, --brightness, --contrast or --saturation")
+                print("before:", describe_imaging(*get_imaging(cam, path, src)))
+                print("after: " + describe_imaging(*get_imaging(cam, path, src)) if set_imaging(cam, path, src, want)
+                      else "nothing to change")
+            else:
+                print(describe_imaging(*get_imaging(cam, path, src)))
+        except (OSError, RuntimeError) as e:
+            sys.exit("ONVIF error: %s" % e)
         return
     if a.action in ("time", "settime"):
         try:
